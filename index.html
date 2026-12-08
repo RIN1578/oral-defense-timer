@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>口試倒數計時</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #8b949e;
+    --accent: #3fb950;
+    --btn: #21262d;
+    --btn-border: #30363d;
+  }
+  body[data-phase="p20"] { --accent: #58a6ff; }
+  body[data-phase="p10"] { --accent: #d29922; }
+  body[data-phase="p5"]  { --accent: #f0883e; }
+  body[data-phase="p1"]  { --accent: #f85149; }
+  body[data-phase="p30s"]{ --accent: #ff4d4d; }
+  body[data-phase="over"]{ --accent: #ff4d4d; --bg: #2a0a0c; }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2.5vh; padding: 16px; overflow: hidden;
+    transition: background .6s;
+  }
+  h1 { margin: 0; font-size: clamp(18px, 3.2vw, 34px); font-weight: 600; color: var(--muted); letter-spacing: .1em; }
+  #time {
+    font-family: "Consolas", "SF Mono", ui-monospace, monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: clamp(80px, 26vw, 360px);
+    line-height: 1; font-weight: 700;
+    color: var(--accent);
+    transition: color .6s;
+  }
+  body[data-phase="p30s"] #time, body[data-phase="over"] #time { animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  #bar { width: min(90vw, 1100px); height: 14px; background: var(--btn); border-radius: 7px; overflow: hidden; }
+  #fill { height: 100%; width: 100%; background: var(--accent); transition: width .25s linear, background .6s; }
+
+  #marks { width: min(90vw, 1100px); display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
+  .mark {
+    padding: 4px 14px; border-radius: 999px; border: 1px solid var(--btn-border);
+    color: var(--muted); font-size: clamp(13px, 1.6vw, 18px);
+  }
+  .mark.done { background: var(--accent); color: #0d1117; border-color: var(--accent); font-weight: 700; }
+
+  #controls { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+  button {
+    background: var(--btn); color: var(--fg); border: 1px solid var(--btn-border);
+    border-radius: 8px; padding: 12px 26px; font-size: clamp(15px, 1.8vw, 20px); cursor: pointer;
+    font-family: inherit;
+  }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); color: #0d1117; border-color: var(--accent); font-weight: 700; }
+  #setup { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 15px; }
+  #setup input { width: 64px; padding: 6px; font-size: 15px; background: var(--btn); color: var(--fg); border: 1px solid var(--btn-border); border-radius: 6px; text-align: center; }
+  #hint { color: var(--muted); font-size: 13px; opacity: .7; }
+
+  /* 醒目提醒 */
+  #alert {
+    position: fixed; inset: 0; display: none;
+    align-items: center; justify-content: center; flex-direction: column; gap: 2vh;
+    background: var(--accent); color: #0d1117; z-index: 10; pointer-events: none;
+    animation: flash .5s steps(1) 6;
+  }
+  #alert.show { display: flex; }
+  #alert .big { font-size: clamp(60px, 16vw, 240px); font-weight: 900; line-height: 1.05; text-align: center; }
+  @keyframes flash { 50% { background: #fff; } }
+</style>
+</head>
+<body data-phase="p30">
+  <h1>碩士學位口試　剩餘時間</h1>
+  <div id="time">30:00</div>
+  <div id="bar"><div id="fill"></div></div>
+  <div id="marks"></div>
+  <div id="controls">
+    <button id="startBtn" class="primary">開始</button>
+    <button id="resetBtn">重設</button>
+    <button id="fsBtn">全螢幕</button>
+    <button id="soundBtn">聲音：開</button>
+  </div>
+  <div id="setup">總時長 <input id="mins" type="number" min="1" max="180" value="30"> 分鐘</div>
+  <div id="hint">快捷鍵：空白鍵 開始／暫停　R 重設　F 全螢幕　M 靜音　提醒 6 秒後自動消失</div>
+
+  <div id="alert"><div class="big" id="alertText"></div></div>
+
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const speed = Math.max(1, Number(params.get("speed")) || 1);   // 測試用：?speed=60
+  const ALERTS = [20 * 60, 10 * 60, 5 * 60, 3 * 60, 60, 30];       // 秒
+  const label = s => s >= 60 ? `剩餘 ${s / 60} 分鐘` : `剩餘 ${s} 秒`;
+
+  const $ = id => document.getElementById(id);
+  const timeEl = $("time"), fill = $("fill"), startBtn = $("startBtn"),
+        alertEl = $("alert"), alertText = $("alertText"), minsEl = $("mins"), marksEl = $("marks");
+
+  let total = 30 * 60, remainingAtPause = total, endAt = null, fired = new Set(),
+      sound = true, timer = null, alertTimer = null, wakeLock = null;
+
+  const qMins = Number(params.get("min"));
+  if (qMins > 0) { minsEl.value = qMins; }
+
+  function buildMarks() {
+    marksEl.innerHTML = "";
+    ALERTS.filter(s => s < total).forEach(s => {
+      const d = document.createElement("span");
+      d.className = "mark"; d.dataset.s = s;
+      d.textContent = s >= 60 ? `${s / 60} 分` : `${s} 秒`;
+      marksEl.appendChild(d);
+    });
+  }
+
+  function remaining() {
+    if (endAt === null) return remainingAtPause;
+    return (endAt - performance.now()) / 1000 * speed;
+  }
+
+  function fmt(sec) {
+    const neg = sec < 0;
+    const s = Math.abs(neg ? Math.floor(sec) : Math.ceil(sec));
+    const m = Math.floor(s / 60), r = s % 60;
+    return (neg ? "+" : "") + String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+  }
+
+  function phase(sec) {
+    if (sec <= 0) return "over";
+    if (sec <= 30) return "p30s";
+    if (sec <= 60) return "p1";
+    if (sec <= 300) return "p5";
+    if (sec <= 600) return "p10";
+    if (sec <= 1200) return "p20";
+    return "p30";
+  }
+
+  let audioCtx = null;
+  function beep(times = 3, freq = 880) {
+    if (!sound) return;
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const t0 = audioCtx.currentTime;
+      for (let i = 0; i < times; i++) {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.frequency.value = freq; o.type = "sine";
+        o.connect(g); g.connect(audioCtx.destination);
+        const t = t0 + i * 0.35;
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.5, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.25);
+        o.start(t); o.stop(t + 0.3);
+      }
+    } catch (e) {}
+  }
+
+  function showAlert(text, beeps, freq) {
+    alertText.textContent = text;
+    alertEl.classList.remove("show"); void alertEl.offsetWidth; // 重新觸發閃爍動畫
+    alertEl.classList.add("show");
+    beep(beeps, freq);
+    clearTimeout(alertTimer);
+    alertTimer = setTimeout(hideAlert, 6000);
+  }
+  function hideAlert() { alertEl.classList.remove("show"); }
+
+  function render() {
+    const sec = remaining();
+    timeEl.textContent = fmt(sec);
+    document.body.dataset.phase = phase(sec);
+    fill.style.width = Math.max(0, Math.min(100, sec / total * 100)) + "%";
+    document.title = (sec <= 0 ? "時間到 " : "") + fmt(sec) + "｜口試倒數";
+    marksEl.querySelectorAll(".mark").forEach(m => m.classList.toggle("done", sec <= Number(m.dataset.s)));
+
+    if (endAt !== null) {
+      // 同時跨過多個門檻（分頁在背景被節流時）只提醒最近的一個
+      let latest = null;
+      for (const s of ALERTS) {
+        if (s < total && sec <= s && !fired.has(s)) { fired.add(s); latest = s; }
+      }
+      if (sec <= 0 && !fired.has(0)) {
+        fired.add(0);
+        showAlert("時間到", 6, 1320);
+      } else if (latest !== null) {
+        showAlert(label(latest), latest <= 60 ? 4 : 3, latest <= 60 ? 1100 : 880);
+      }
+    }
+  }
+
+  async function requestWake() {
+    try { if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+
+  function start() {
+    if (endAt !== null) return;
+    if (audioCtx === null && sound) { try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
+    endAt = performance.now() + remainingAtPause / speed * 1000;
+    timer = setInterval(render, 100);
+    startBtn.textContent = "暫停";
+    minsEl.disabled = true;
+    requestWake();
+    render();
+  }
+  function pause() {
+    if (endAt === null) return;
+    remainingAtPause = remaining();
+    endAt = null;
+    clearInterval(timer);
+    startBtn.textContent = "繼續";
+    if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+    render();
+  }
+  function reset() {
+    pause();
+    total = Math.round(Math.max(1, Math.min(180, Number(minsEl.value) || 30)) * 60);
+    remainingAtPause = total;
+    fired = new Set();
+    startBtn.textContent = "開始";
+    minsEl.disabled = false;
+    hideAlert();
+    buildMarks();
+    render();
+  }
+  function toggle() { endAt === null ? start() : pause(); }
+  function fullscreen() {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen?.();
+  }
+  function toggleSound() {
+    sound = !sound;
+    $("soundBtn").textContent = "聲音：" + (sound ? "開" : "關");
+  }
+
+  startBtn.onclick = toggle;
+  $("resetBtn").onclick = () => { if (endAt === null || confirm("確定要重設計時？")) reset(); };
+  $("fsBtn").onclick = fullscreen;
+  $("soundBtn").onclick = toggleSound;
+  minsEl.onchange = reset;
+
+  document.addEventListener("keydown", e => {
+    if (e.target === minsEl) return;
+    if (alertEl.classList.contains("show")) { hideAlert(); if (e.code !== "Space") return; e.preventDefault(); return; }
+    if (e.code === "Space") { e.preventDefault(); toggle(); }
+    else if (e.key === "r" || e.key === "R") { if (endAt === null || confirm("確定要重設計時？")) reset(); }
+    else if (e.key === "f" || e.key === "F") fullscreen();
+    else if (e.key === "m" || e.key === "M") toggleSound();
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && endAt !== null) requestWake();
+  });
+
+  reset();
+})();
+</script>
+</body>
+</html>
